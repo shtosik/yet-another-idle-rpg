@@ -18,4 +18,6 @@ Known weakness: thin, elongated subjects (bows) come out inconsistently; the age
 
 Accepted for all five families. The live checks for `enemy-pixel`, `portrait-pixel` (pixel via IP-Adapter + downscale + outline + palette) and `zone-pixel` (block pixelate) confirmed the approach; `town-painterly` needs no pixel step and only uses the references for style. The item style gate (#34) is the one review that was blocking; revisit a pixel LoRA only if a later review rejects results across several families.
 
+**Amended 2026-12-22:** `enemy-pixel` is now drawn by Z-Image-Turbo from text alone, without IP-Adapter references, because SDXL cannot count limbs or hold weapons. The downscale, outline and palette steps still make the pixel art. Items, portraits, icons and backgrounds stay on SDXL with references, and so does `enemy-sdxl` for creatures that need a control image. Details in `docs/systems/asset-pipeline.md` § Species recipes.
+
 Consequences: art-pixel size is a code constant per family (items 1 px at 48², enemies and portraits 2 px, zones 4 px), so assets generated at different times stay on one grid; references must be real, distinct art (placeholder duplicates are excluded); the pipeline is tested without a GPU (`npm run test:assets`).

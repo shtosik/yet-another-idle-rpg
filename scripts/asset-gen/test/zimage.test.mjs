@@ -8,19 +8,19 @@ import { generateJob, pickCandidate } from '../generate.mjs'
 import { parseJobs } from '../lib/batch.mjs'
 import { readManifest } from '../lib/manifest.mjs'
 import { prepareSource } from '../lib/source.mjs'
-import { buildZImageGraph, generateStructure, sourcePathFor, ZIMAGE_CLIP, ZIMAGE_UNET, ZIMAGE_VAE } from '../lib/zimage.mjs'
+import { buildZImageGraph, generateStructure, sourcePathFor, ZIMAGE_CLIP, ZIMAGE_UNET, ZIMAGE_VAE, zimagePrompt } from '../lib/zimage.mjs'
 
 const scratch = () => mkdtempSync(join(tmpdir(), 'asset-gen-'))
 const frame = (w, h, rgb) => sharp({ create: { width: w, height: h, channels: 3, background: rgb } }).png().toBuffer()
 const SOURCE = 'scripts/asset-gen/refs/control/crab-source.png'
 
-test('Z-Image graph: lumina2 text encoder, 8 steps at cfg 1, prompt gets the sprite suffix, all links valid', () => {
+test('Z-Image graph: lumina2 text encoder, 8 steps at cfg 1, all links valid', () => {
     const g = buildZImageGraph({ prompt: 'a red crab, front view', seed: 7 })
     assert.equal(g.unet.inputs.unet_name, ZIMAGE_UNET)
     assert.equal(g.clip.inputs.clip_name, ZIMAGE_CLIP)
     assert.equal(g.clip.inputs.type, 'lumina2')
     assert.equal(g.vae.inputs.vae_name, ZIMAGE_VAE)
-    assert.equal(g.positive.inputs.text, 'a red crab, front view Pixel art game sprite, no shadow, plain white background.')
+    assert.equal(g.positive.inputs.text, 'a red crab, front view')
     assert.deepEqual([g.sampler.inputs.steps, g.sampler.inputs.cfg, g.sampler.inputs.seed], [8, 1, 7])
     assert.deepEqual(g.sampler.inputs.negative, ['negative', 0])
     for (const [id, node] of Object.entries(g)) {
@@ -30,19 +30,27 @@ test('Z-Image graph: lumina2 text encoder, 8 steps at cfg 1, prompt gets the spr
     }
 })
 
+test('zimagePrompt asks for the backdrop the key step cuts out', () => {
+    const text = zimagePrompt({ subject: 'One rat. ', stylePrompt: 'Pixel art.', backdrop: 'green' })
+    assert.equal(text, 'One rat. Pixel art. The background is one flat solid pure green colour #00FF00, no shadow, no ground.')
+})
+
 test('generateStructure draws one candidate per seed, and --pick freezes one as the named source without a manifest entry', async () => {
     const root = scratch()
     const tmpDir = join(root, '.tmp-gen')
     const manifestPath = join(root, 'manifest.json')
     const seeds = []
+    const prompts = []
     const comfy = {
         run: async (graph) => {
             seeds.push(graph.sampler.inputs.seed)
+            prompts.push(graph.positive.inputs.text)
             return [await frame(64, 64, { r: 200, g: 40 + seeds.length, b: 40 })]
         },
     }
     const result = await generateStructure({ comfy, prompt: 'a red crab', name: 'crab', seed: 100, count: 3, tmpDir })
     assert.deepEqual(seeds, [100, 101, 102])
+    assert.equal(prompts[0], 'a red crab Pixel art game sprite, no shadow, plain white background.')
     assert.equal(result.slug, 'zimage-crab')
     assert.equal(result.target, sourcePathFor('crab'))
     assert.ok(existsSync(result.sheet))
@@ -77,7 +85,7 @@ test('a job with a source repaints it: one repeated latent, denoise and source r
         },
     }
     const result = await generateJob({
-        comfy, familyId: 'enemy-pixel', target: 'out/crab.png', subject: 'a crab', seed: 3, count: 2, tier: 'tiny', tmpDir,
+        comfy, familyId: 'enemy-sdxl', target: 'out/crab.png', subject: 'a crab', seed: 3, count: 2, tier: 'tiny', tmpDir,
         source: SOURCE, overrides: { denoise: 0.5, layer: false },
     })
     assert.equal(graph.sampler.inputs.denoise, 0.5)
@@ -87,17 +95,17 @@ test('a job with a source repaints it: one repeated latent, denoise and source r
     assert.equal(result.candidates.length, 2)
 
     const plainComfy = { run: async () => [await frame(64, 64, { r: 1, g: 2, b: 3 })] }
-    const plain = await generateJob({ comfy: plainComfy, familyId: 'enemy-pixel', target: 'out/plain.png', subject: 's', seed: 1, count: 1, tier: 'tiny', tmpDir })
+    const plain = await generateJob({ comfy: plainComfy, familyId: 'enemy-sdxl', target: 'out/plain.png', subject: 's', seed: 1, count: 1, tier: 'tiny', tmpDir })
     assert.equal(plain.source, null)
     assert.equal(plain.denoise, null)
     await assert.rejects(
-        generateJob({ comfy, familyId: 'enemy-pixel', target: 'out/crab.png', subject: 'a crab', seed: 3, count: 1, tier: 'tiny', tmpDir, source: SOURCE }),
+        generateJob({ comfy, familyId: 'enemy-sdxl', target: 'out/crab.png', subject: 'a crab', seed: 3, count: 1, tier: 'tiny', tmpDir, source: SOURCE }),
         /pass layer: false/,
     )
 })
 
 test('batch jobs validate source: it must exist, stay in (0, 1], and need layer: false on a LayerDiffuse family', () => {
-    const job = { family: 'enemy-pixel', target: 'a.png', subject: 's', layer: false }
+    const job = { family: 'enemy-sdxl', target: 'a.png', subject: 's', layer: false }
     const [ok] = parseJobs([{ ...job, source: SOURCE, denoise: 0.45 }])
     assert.equal(ok.source, SOURCE)
     assert.throws(

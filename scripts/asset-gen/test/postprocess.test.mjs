@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import sharp from 'sharp'
 import { existsSync } from 'node:fs'
-import { MATTE_MODEL, alpha, cleanMask, cover, fit, shave, keyout, matte, outline, pixelate, quantize, runPipeline, tile, trim, unshadow } from '../lib/postprocess.mjs'
+import { MATTE_MODEL, alpha, backdropClash, cleanMask, key, cover, fit, shave, keyout, matte, outline, pixelate, quantize, runPipeline, tile, trim, unshadow } from '../lib/postprocess.mjs'
 
 const rawOf = async (buf) => {
     const { data, info } = await sharp(buf).ensureAlpha().raw().toBuffer({ resolveWithObject: true })
@@ -47,6 +47,42 @@ test('unshadow keeps a narrow grey foot and leaves an image without grey at the 
     assert.equal(alphaAt(foot, 150, 330), 255, 'a grey foot narrower than minWidth stays')
     const plain = await figure([])
     assert.equal(await unshadow(plain), plain)
+})
+
+/** Coloured rects on a 300×300 canvas: [x, y, w, h, colour]. */
+const scene = (background, rects) =>
+    sharp({ create: { width: 300, height: 300, channels: 3, background } })
+        .composite(rects.map(([left, top, width, height, colour]) => ({ input: { create: { width, height, channels: 3, background: colour } }, left, top })))
+        .png()
+        .toBuffer()
+
+test('key cuts a drifted backdrop with its shadow, pockets and painted frame, and keeps the dark outline', async () => {
+    const pink = '#e0309a' // what the model draws when asked for #ff00ff
+    const out = await rawOf(await key(await scene(pink, [
+        [0, 0, 300, 4, '#101010'], [0, 296, 300, 4, '#101010'], [0, 0, 4, 300, '#101010'], [296, 0, 4, 300, '#101010'], // frame
+        [60, 230, 180, 20, '#701850'], // cast shadow: the backdrop, darker
+        [100, 60, 100, 180, '#1c0414'], // outline: near-black with the backdrop's tint
+        [110, 70, 80, 160, '#3f8f3a'],
+        [130, 120, 40, 40, pink], // a pocket, like the inside of a bow
+        [140, 0, 20, 70, '#3f8f3a'], // a spear that touches the frame
+    ])))
+    assert.equal(alphaAt(out, 1, 150), 0, 'frame')
+    assert.equal(alphaAt(out, 30, 30), 0, 'backdrop')
+    assert.equal(alphaAt(out, 70, 240), 0, 'shadow')
+    assert.equal(alphaAt(out, 150, 140), 0, 'pocket')
+    assert.equal(alphaAt(out, 105, 150), 255, 'outline')
+    assert.equal(alphaAt(out, 120, 100), 255, 'body')
+})
+
+test('key leaves an image without the asked backdrop alone, so QC flags the slab', async () => {
+    const white = await scene('#f0f0f0', [[100, 60, 100, 180, '#3f8f3a']])
+    assert.equal(await key(white), white)
+})
+
+test('backdropClash measures how much of a sprite the key would eat', async () => {
+    const purple = await scene('#3f8f3a', [[0, 0, 300, 150, '#c030c8']])
+    assert.ok(Math.abs((await backdropClash(purple, 'magenta')) - 0.5) < 0.01)
+    assert.ok((await backdropClash(await scene('#806040', []), 'magenta')) === 0)
 })
 
 test('keyout removes the solid background around a square and keeps the square', async () => {

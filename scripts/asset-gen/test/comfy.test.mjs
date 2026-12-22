@@ -17,7 +17,7 @@ const wsFrame = (text) => Buffer.concat([Buffer.from([0x81, Buffer.byteLength(te
  * `mode`: 'socket' announces completion over ws, 'history' never does (forces the poll fallback), 'error' fails the run.
  */
 function startFake({ mode = 'socket', checkpoints = ['good.safetensors'] } = {}) {
-    const state = { submitted: [], sockets: [], historyHits: 0 }
+    const state = { submitted: [], sockets: [], cancelled: [], historyHits: 0 }
     const server = http.createServer(async (req, res) => {
         const url = new URL(req.url, 'http://x')
         const json = (body, status = 200) => {
@@ -44,6 +44,12 @@ function startFake({ mode = 'socket', checkpoints = ['good.safetensors'] } = {})
             // 'late': the completion event is out, but /history only carries outputs from its 3rd read on
             const done = mode === 'history' || mode === 'socket' || (mode === 'late' && ++state.historyHits >= 3)
             return json(done ? { p1: { outputs: { save: { images: [{ filename: 'a.png', subfolder: '', type: 'output' }, { filename: 'b.png', subfolder: '', type: 'output' }] } } } } : {})
+        }
+        if (url.pathname === '/queue' || url.pathname === '/interrupt') {
+            let body = ''
+            for await (const chunk of req) body += chunk
+            state.cancelled.push([url.pathname, JSON.parse(body)])
+            return json({})
         }
         if (url.pathname === '/view') {
             res.writeHead(200, { 'content-type': 'image/png' })
@@ -104,6 +110,16 @@ test('execution_error from the server rejects the run', async () => {
     const fake = await startFake({ mode: 'error' })
     try {
         await assert.rejects(comfyFor(fake).run({}), /execution error: boom/)
+    } finally {
+        fake.close()
+    }
+})
+
+test('a run that times out is taken off the server, by its own id only', async () => {
+    const fake = await startFake({ mode: 'silent' })
+    try {
+        await assert.rejects(comfyFor(fake, { runTimeoutMs: 100 }).run({}), /timed out waiting for ComfyUI/)
+        assert.deepEqual(fake.state.cancelled, [['/queue', { delete: ['p1'] }], ['/interrupt', { prompt_id: 'p1' }]])
     } finally {
         fake.close()
     }

@@ -1,6 +1,6 @@
 ---
 name: asset-generator
-description: Generates 2D game art (item icons, enemy sprites, NPC portraits, zone and town backgrounds) with the local ComfyUI/SDXL pipeline when an asset is missing, is a placeholder, or needs regenerating. Maps the request to a Style Family, writes the subject only, picks the best candidate itself and leaves the file uncommitted. Triggers on phrases like "generate an asset for X", "we're missing the icon for Y", "create an NPC portrait for Z", "regenerate the sprite for W", "generate the background for this building".
+description: Generates 2D game art (item icons, enemy sprites, NPC portraits, zone and town backgrounds) with the local ComfyUI pipeline when an asset is missing, is a placeholder, or needs regenerating. Maps the request to a Style Family, writes the subject only, picks the best candidate itself and leaves the file uncommitted. Triggers on phrases like "generate an asset for X", "we're missing the icon for Y", "create an NPC portrait for Z", "regenerate the sprite for W", "generate the background for this building".
 tools: [Read, Write, Bash, Glob, Grep]
 ---
 
@@ -16,7 +16,7 @@ if unsure.
 | Asset | Family | Target |
 |---|---|---|
 | item icon | `item-pixel` | `src/assets/img/items/<enumName>.png` |
-| enemy sprite | `enemy-pixel` | `src/assets/img/enemies/<enumName>.png` |
+| enemy sprite | `enemy-pixel` (spiders, crabs: `enemy-sdxl`) | `src/assets/img/enemies/<enumName>.png` |
 | NPC portrait | `portrait-pixel` | `src/assets/img/avatars/<town>/<town><Name>.png` |
 | zone background | `zone-pixel` | `src/assets/img/backgrounds/<zone>-vertical.png` |
 | town / building background | `town-painterly` | `towns-data.ts` `url:` path |
@@ -39,7 +39,7 @@ per image, Weapons):
 - **One creature:** start with "a single …" or "one …", name the species once, say "alone" for animals that come in groups, use no view words ("side view", "turnaround") unless a control fixes the pose.
 - **No environment:** nothing on the floor (moss, roots, puddles, a mound) as part of the creature; reject a candidate that stands on one.
 - **Markings:** "skull-like" and "face"/"eyes" make it draw real skulls and painted faces; write them only when wanted.
-- **Weapons:** one weapon, named once with its hand and "nothing in the other hand"; a plain straight shape with proportions ("long blade with a short hilt and a small crossguard"); nothing attached (no quiver, sheath). A bow, sling, whip or flail is error-prone: generate 8 candidates or suggest another weapon.
+- **Weapons:** one weapon, named once with its hand and "nothing in the other hand"; a plain straight shape with proportions ("long blade with a short hilt and a small crossguard"); nothing attached (no quiver, sheath). A sling, whip or flail is error-prone: generate 8 candidates or suggest another weapon.
 - **Tier:** from lore if known: `tiny` 96, `small` 144, `medium` 192, `large` 256 (longer side). No hint: omit `--tier` (the result reports `sizeGuessed: true`).
 
 **Backgrounds** (`town-painterly`, no people or text): the family refs pull results bright and prompt words alone do
@@ -54,19 +54,22 @@ not remove a lake, sky or pale trunks, so a dark scene is made by repainting a d
 node scripts/asset-gen/generate.mjs --family <family> --target <path> --subject "<subject>" [--tier <tier>]
 ```
 
-Use `--count 6` for enemies and portraits (anatomy fails often), 4 otherwise. SDXL cannot count limbs, so creatures
-whose count defines the species need a fixed structure. The `enemy-pixel` family already carries the **enemy recipe**
-(LayerDiffuse transparency, no Hyper LoRA, golden references); the species recipes in
-`docs/systems/asset-pipeline.md` § Species recipes add to it. Follow them:
+Use `--count 6` for portraits and `enemy-sdxl` (anatomy fails often), 4 otherwise. **Enemies** use `enemy-pixel`: Z-Image
+draws them from the subject alone, on a magenta backdrop that is cut out by colour. A purple, pink or magenta creature
+needs `--backdrop green`. When a candidate is good except for one thing (a mace instead of a club, a leftover shadow),
+fix that instead of rerolling: `--pick` it first (so the manifest has its subject and seed), then `--edit <target path>
+--instruction "<what changes, and how it looks afterwards>"` and `--pick <n> --slug edit-<name>` (the doc § Editing a sprite has wordings that work).
+
+SDXL cannot count limbs, so creatures whose count defines the species use `--family enemy-sdxl` with a fixed structure
+(`docs/systems/asset-pipeline.md` § Species recipes):
 - **Spiders:** `--control spider --control-strength 0.75 --control-end 0.8 --ip-weight 0.5`, a frozen silhouette of a
   checked spider (batch field `control`). Only the outline is fixed, so colour and markings come from the subject; the
   weaker `--ip-weight` keeps the subject's colours (the family default 0.8 washes them out).
-- **Crabs and other creatures Z-Image draws correctly** (claws, stalks, body plan): draw the structure first,
+- **Crabs:** draw the structure first,
   `--zimage "<prompt>" --name <creature>`, `Read` its `.tmp-gen/<slug>/sheet.png`, count the parts, then freeze the best one with
   `--pick <n> --slug zimage-<creature>`, and repaint it with `--source scripts/asset-gen/refs/control/<creature>-source.png --no-layer --ip-weight 0.5` (batch: `layer: false`; a repaint is matted, and the run is rejected without that).
   Choose a source with no face or marks on the shell, since the repaint keeps them. State in your report which source you froze.
-- **Four-legged animals:** `--control quadruped` (hand-drawn side-view skeleton; not yet tried with Z-Image).
-- **Humanoids with a weapon:** lean ones (goblin, bandit, skeleton): `--control bipedLean --weapon knife|sword|club|axe|spear|staff`;
+- **A humanoid that must hold a fixed pose** (otherwise use `enemy-pixel`): lean ones (goblin, bandit, skeleton): `--control bipedLean --weapon knife|sword|club|axe|spear|staff`;
   a troll or ogre with an axe: `--control bulkyAxe` (the axe is part of the pose, no `--weapon`). Both with
   `--control-strength 0.75 --control-end 0.8` (batch fields `control`, `weapon`). Still name the weapon and its hand in
   the subject. Any other bulky weapon, or a bow: report that a pose is needed (the doc § Weapons says how to make one)
@@ -107,11 +110,11 @@ Run **one batch at a time**: every process shares the single ComfyUI queue, and 
 for more than 10 minutes fails with "timed out waiting for ComfyUI" (two concurrent batches did exactly that). Split
 a big redo into batches and start the next when the previous has finished.
 ComfyUI is started with `--reserve-vram 2`, so the desktop stays usable, but a batch still uses the whole GPU while it
-runs. Each Z-Image candidate takes about 9 s and each SDXL repaint or LayerDiffuse candidate 10-20 s.
+runs. Each Z-Image candidate takes about 10 s, each `--edit` candidate about 5 s and each SDXL repaint or LayerDiffuse candidate 10-20 s.
 
 Setup the pipeline relies on, outside git (see the doc): the ISNet matting model, the LayerDiffuse custom node in the
 Krita-managed ComfyUI (a Krita AI Diffusion update can remove it: if `LayeredDiffusionApply` is missing, reinstall it
-before anything else), and the Z-Image files. If one is missing, report it instead of falling back to another recipe.
+before anything else), and the Z-Image and FLUX.2 klein files. If one is missing, report it instead of falling back to another recipe.
 
 Final report: the path written per asset, the sheet path, any `sizeGuessed` tiers, assets skipped and why, and any
 result that is **excellent enough to become a family reference** (listed only; the user approves adding references

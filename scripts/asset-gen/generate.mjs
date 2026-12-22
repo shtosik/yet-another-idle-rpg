@@ -9,6 +9,9 @@
 //   node scripts/asset-gen/generate.mjs --batch jobs.json       # [{family,target,subject,count?,seed?,tier?,tag?}], one boot
 //   node scripts/asset-gen/generate.mjs --estimate-hue <base target>   # from the existing base + -shiny pair; stores shinyHue
 //   node scripts/asset-gen/generate.mjs --shiny-of <base target> [--hue N] [--saturation X] [--brightness X]   # writes <name>-shiny.png beside the base
+//   node scripts/asset-gen/generate.mjs --edit <sprite> --instruction "<one change>" [--target <path>] [--count 3] [--seed N]
+//        # FLUX.2 klein changes a finished sprite and keeps the rest; --pick N --slug edit-<name> writes it back
+//        # say how it looks afterwards too; {backdrop} becomes the colour behind the sprite: "Remove the shadow on the ground, so its feet stand on plain {backdrop}"
 //   node scripts/asset-gen/generate.mjs --list-families | --stop
 //
 //   node scripts/asset-gen/generate.mjs --zimage "<what to draw, view and body plan>" --name crab [--count 8] [--seed N]
@@ -17,13 +20,14 @@
 //        [--thicken 8]   # freezes a checked structure image and its silhouette in refs/control; then --control goblinArcher works
 //        # --thicken grows the outline by N px so thin lines (bowstring) survive the pixelate step
 //        [--hand x,y [--grip-angle 20] [--weapon-scale 1]]   # stores the hand anchor (control px) so --weapon works
-//   ... --control biped --weapon knife|sword|club|axe|spear|staff   # code draws a straight weapon into the control at its hand
-//   ... --source scripts/asset-gen/refs/control/crab-source.png --no-layer [--denoise 0.45]   # SDXL repaints a frozen source in the family's style
-//        # enemy-pixel generates with LayerDiffuse (transparent) by default; --no-layer matts instead, which a repaint needs
+//   ... --family enemy-sdxl --control bipedLean --weapon knife|sword|club|axe|spear|staff   # code draws a straight weapon into the control at its hand
+//   ... --family enemy-sdxl --source scripts/asset-gen/refs/control/crab-source.png --no-layer [--denoise 0.45]   # SDXL repaints a frozen source in the family's style
+//        # enemy-sdxl generates with LayerDiffuse (transparent) by default; --no-layer matts instead, which a repaint needs
 //   ... --source <image> --mask <image>   # inpaint (Fooocus patch): white repainted, black kept, grey partly
 //        # map windows: node scripts/asset-gen/map-window.mjs prep ..., then a --batch job with "regions", then map-window.mjs compose
 //
 // Tuning overrides (A/B runs): --steps --cfg --ip-weight --ip-type "<IP-Adapter weight type>" --ip-combine average|concat --sampler --grid --colors --tag <suffix for the slug>
+// --backdrop magenta|green (enemy-pixel): the colour drawn behind the subject and cut out; green for purple or pink subjects
 // --style "<prompt>" replaces the family's style prompt for this job; --negative "<terms>" adds to its negative prompt
 // --ref <repo path> (repeatable) replaces the family's reference images for this job, e.g. a species-specific set
 // Progress goes to stderr; the result is a single JSON document on stdout.
@@ -35,17 +39,23 @@ import { pathToFileURL } from 'node:url'
 import { parseJobs, runBatch } from './lib/batch.mjs'
 import { createComfy } from './lib/comfy.mjs'
 import { CONTROL_TYPES, controlImage } from './lib/controls.mjs'
-import { MANIFEST_PATH, readManifest, recordEntry, setField } from './lib/manifest.mjs'
+import { MANIFEST_PATH, readManifest, recordEdit, recordEntry, setField } from './lib/manifest.mjs'
+import { editSprite, KLEIN_UNET } from './lib/klein.mjs'
 import { estimateHue, hueShift, shinyPathFor } from './lib/shiny.mjs'
-import { runPipeline } from './lib/postprocess.mjs'
+import { BACKDROPS, runPipeline } from './lib/postprocess.mjs'
 import { imageStats, qcBackground, qcCandidate } from './lib/qc.mjs'
 import { loadRefs } from './lib/refs.mjs'
 import { makeSheet } from './lib/sheet.mjs'
 import { makeControl } from './lib/silhouette.mjs'
 import { prepareSource } from './lib/source.mjs'
 import { buildGraph, LINEART_TYPE, sourceDenoise } from './lib/workflow.mjs'
-import { generateStructure } from './lib/zimage.mjs'
-import { assertRegistry, DEFAULT_TIER, FAMILIES, getFamily, REPO_ROOT, resolvePost } from './styles.mjs'
+import { buildZImageGraph, generateStructure, zimagePrompt } from './lib/zimage.mjs'
+import { assertRegistry, DEFAULT_TIER, FAMILIES, getFamily, REPO_ROOT, resolvePost, ZIMAGE_UNSUPPORTED } from './styles.mjs'
+
+const num = (value) => (value === undefined ? undefined : Number(value))
+const DIFFUSION_MODEL = { node: 'UNETLoader', input: 'unet_name' }
+/** Where ComfyUI lists the family's model: SDXL is a checkpoint, Z-Image a bare diffusion model. */
+export const checkpointLoader = (family) => (family.engine === 'zimage' ? DIFFUSION_MODEL : undefined)
 
 const TMP_DIR = join(REPO_ROOT, '.tmp-gen')
 const log = (...args) => console.error('[asset-gen]', ...args)
@@ -53,7 +63,8 @@ const log = (...args) => console.error('[asset-gen]', ...args)
 export const slugFor = (familyId, target, tag) => `${familyId}-${basename(target, extname(target))}${tag ? `-${tag}` : ''}`
 
 /** Returns a family copy with CLI tuning overrides applied (never mutates the registry). */
-export function applyOverrides(family, { steps, cfg, ipWeight, ipWeightType, ipCombine, sampler, grid, colors, refs, stylePrompt, negative, layer, lora, erode, fillHoles }) {
+export function applyOverrides(family, { steps, cfg, ipWeight, ipWeightType, ipCombine, sampler, grid, colors, refs, stylePrompt, negative, layer, lora, erode, fillHoles, backdrop }) {
+    if (backdrop !== undefined && !BACKDROPS[backdrop]) throw new Error(`Unknown backdrop "${backdrop}". Known: ${Object.keys(BACKDROPS).join(', ')}`)
     const next = { ...family, sampler: { ...family.sampler }, post: family.post.map(([name, params]) => [name, { ...params }]) }
     if (lora !== undefined) next.lora = lora
     if (steps !== undefined) next.sampler.steps = Number(steps)
@@ -71,12 +82,14 @@ export function applyOverrides(family, { steps, cfg, ipWeight, ipWeightType, ipC
         const [from, to] = layer ? ['matte', 'alpha'] : ['alpha', 'matte']
         next.post = next.post.map(([name, params]) => (name === from ? [to, {}] : [name, params]))
     }
+    if (backdrop !== undefined) next.backdrop = backdrop
     for (const [name, params] of next.post) {
+        if (backdrop !== undefined && name === 'key') params.backdrop = backdrop
         if (grid !== undefined && name === 'pixelate') params.grid = Number(grid)
         if (colors !== undefined && name === 'quantize') params.colors = Number(colors)
         // cutout cleanup for one job: `erode` px (at generation size) trims a pale halo, `fillHoles` (fraction of the
         // frame) fills see-through patches inside the body
-        if (['alpha', 'matte'].includes(name)) {
+        if (['alpha', 'matte', 'key'].includes(name)) {
             if (erode !== undefined) params.erode = Number(erode)
             if (fillHoles !== undefined) params.holeArea = Number(fillHoles)
         }
@@ -95,11 +108,26 @@ async function runQc({ family, raws, candidates, control, weapon }) {
     return Promise.all(raws.map(async (raw, i) => ({ n: i + 1, ...(await qcCandidate({ raw, candidate: candidates[i], control: controlBuf })) })))
 }
 
+/** The given job fields a `zimage` family cannot use (empty for an SDXL family). */
+export const unsupportedFields = (family, fields) => (family.engine === 'zimage' ? ZIMAGE_UNSUPPORTED.filter((name) => fields[name] !== undefined && fields[name] !== null) : [])
+
+/** One image per seed: Z-Image takes about 9 s each and a batch would not be faster on this card. */
+async function drawWithZImage({ comfy, family, subject, seed, count }) {
+    const prompt = zimagePrompt({ subject, stylePrompt: family.stylePrompt, backdrop: family.backdrop })
+    const raws = []
+    for (let i = 0; i < count; i++) raws.push(...(await comfy.run(buildZImageGraph({ prompt, seed: seed + i, steps: family.sampler.steps }))))
+    return raws
+}
+
 /**
  * Generates `count` candidates for one job into `.tmp-gen/<slug>/` and writes candidate PNGs, sheet and meta.
  * @returns {Promise<object>} the JSON result printed on stdout
  */
-export async function generateJob({ comfy, familyId, target, subject, seed, count = 4, useRef = true, tag, tier, control, weapon, source, mask, regions = [], blockout = false, keepRaw = true, overrides = {}, tmpDir = TMP_DIR }) {
+export async function generateJob({ comfy, familyId, target, subject, seed, count = 4, useRef = true, tag, tier, control, weapon, source, mask, regions, blockout, keepRaw = true, overrides = {}, tmpDir = TMP_DIR }) {
+    const unsupported = unsupportedFields(getFamily(familyId), { control, weapon, source, mask, regions, blockout, ...overrides })
+    if (unsupported.length) throw new Error(`${familyId} is drawn by Z-Image, which has no ${unsupported.join(', ')}: use --family enemy-sdxl`)
+    regions ??= []
+    blockout ??= false
     const family = applyOverrides(getFamily(familyId), overrides)
     if (weapon && !control) throw new Error('--weapon needs --control: the weapon is drawn into the control at its hand anchor')
     if (mask && !source) throw new Error('--mask needs --source: the mask says which part of the source to repaint')
@@ -121,7 +149,7 @@ export async function generateJob({ comfy, familyId, target, subject, seed, coun
     const refs = await loadRefs(family)
     // an inpaint's images line up pixel for pixel, so they must already be the generation size
     const load = async (path) => (await prepareSource(path, family.gen, REPO_ROOT, { exact: !!mask })).toString('base64')
-    const graph = buildGraph({
+    const buildSdxl = async () => buildGraph({
         family, subject, seed, count, useRef,
         refsBase64: refs.map((r) => r.base64),
         control: control
@@ -133,10 +161,9 @@ export async function generateJob({ comfy, familyId, target, subject, seed, coun
             prompt: r.prompt,
             control: r.control ? { base64: await load(r.control), type: r.controlType === 'lineart' ? LINEART_TYPE : undefined, strength: r.controlStrength, end: r.controlEnd } : undefined,
         }))),
-        prefix: `asset-gen/${slug}`,
     })
-    log(`${slug}: ${source ? `repainting ${source},` : 'generating'} ${count} × ${family.gen.join('×')} (${useRef ? `${refs.length} refs` : 'no refs'}, ${family.sampler.steps} steps)`)
-    const raws = await comfy.run(graph)
+    log(`${slug}: ${source ? `repainting ${source},` : 'generating'} ${count} × ${family.gen.join('×')} (${useRef && family.engine !== 'zimage' ? `${refs.length} refs` : 'no refs'}, ${family.sampler.steps} steps)`)
+    const raws = family.engine === 'zimage' ? await drawWithZImage({ comfy, family, subject, seed, count }) : await comfy.run(await buildSdxl())
 
     if (keepRaw) raws.forEach((raw, i) => writeFileSync(join(dir, `raw-${i + 1}.png`), raw))
     const candidates = await Promise.all(raws.map((raw) => runPipeline(raw, post)))
@@ -151,7 +178,7 @@ export async function generateJob({ comfy, familyId, target, subject, seed, coun
     writeFileSync(sheet, await makeSheet({ refs: useRef ? refs.map((r) => r.buffer) : [], candidates, target: family.target, pixel: !!family.pixel, flagged: qc.filter((c) => c.flags.length).map((c) => c.n) }))
 
     const seconds = Math.round((Date.now() - started) / 100) / 10
-    const meta = { slug, family: familyId, target, subject, seed, count: files.length, useRef, tag: tag ?? null, tier: usedTier, control: control ?? null, weapon: weapon ?? null, source: source ?? null, mask: mask ?? null, regions, blockout, denoise: source ? sourceDenoise({ denoise: overrides.denoise, mask, blockout }) : null, layer: !!family.layer, sizeGuessed, seconds, qc }
+    const meta = { slug, family: familyId, target, subject, seed, count: files.length, useRef, tag: tag ?? null, tier: usedTier, control: control ?? null, weapon: weapon ?? null, source: source ?? null, mask: mask ?? null, regions, blockout, denoise: source ? sourceDenoise({ denoise: overrides.denoise, mask, blockout }) : null, layer: !!family.layer, model: family.checkpoint, engine: family.engine ?? 'sdxl', overrides, sizeGuessed, seconds, qc }
     writeFileSync(join(dir, 'meta.json'), JSON.stringify(meta, null, 2))
     return { ...meta, candidates: files, sheet, refs: useRef ? refs.map((r) => r.path) : [] }
 }
@@ -163,8 +190,10 @@ export async function generateJob({ comfy, familyId, target, subject, seed, coun
 export async function reprocessJob({ slug, tmpDir = TMP_DIR, overrides = {} }) {
     const dir = join(tmpDir, slug)
     const meta = JSON.parse(readFileSync(join(dir, 'meta.json'), 'utf8'))
-    // metas from before `layer` was recorded were matted, whatever the family default is now
-    const family = applyOverrides(getFamily(meta.family), { layer: meta.layer ?? false, ...overrides })
+    // metas from before `layer` was recorded were matted, whatever the family default is now; and SDXL drew enemy-pixel
+    // before `engine` was recorded
+    const familyId = meta.family === 'enemy-pixel' && !meta.engine ? 'enemy-sdxl' : meta.family
+    const family = applyOverrides(getFamily(familyId), { layer: meta.layer ?? false, backdrop: meta.overrides?.backdrop, ...overrides })
     const post = resolvePost(family, meta.tier)
     const refs = meta.useRef ? await loadRefs(family) : []
     const raws = []
@@ -184,6 +213,19 @@ export async function reprocessJob({ slug, tmpDir = TMP_DIR, overrides = {} }) {
 }
 
 /**
+ * What a redo needs besides family, subject and seed: the model and every setting that differed from the family's. An
+ * SDXL batch shares one seed, so its candidate is only found again with the same `count` and number.
+ */
+function recipeOf(meta, n) {
+    const set = Object.entries({ control: meta.control, weapon: meta.weapon, source: meta.source, mask: meta.mask, ...meta.overrides }).filter(([, value]) => value !== undefined && value !== null)
+    if (meta.regions?.length) set.push(['regions', meta.regions])
+    if (meta.blockout) set.push(['blockout', true])
+    if (meta.useRef === false) set.push(['noRef', true])
+    const batch = meta.engine === 'zimage' ? {} : { count: meta.count, pick: n }
+    return { model: meta.model, ...batch, ...Object.fromEntries(set) }
+}
+
+/**
  * Copies candidate `n` of `slug` to the job's target path and records it in the manifest (scratch targets under
  * `.tmp-gen/` and frozen sources under `refs/` are not recorded).
  */
@@ -195,7 +237,10 @@ export function pickCandidate({ slug, n, tmpDir = TMP_DIR, root = REPO_ROOT, man
     mkdirSync(dirname(dest), { recursive: true })
     copyFileSync(join(dir, `candidate-${n}.png`), dest)
     const target = relative(root, dest).replaceAll('\\', '/')
-    const entry = target.startsWith('.tmp-gen/') || target.startsWith('scripts/asset-gen/refs/') ? null : recordEntry(target, { family: meta.family, tier: meta.tier, subject: meta.subject, seed: meta.seed, date }, manifestPath)
+    const scratch = target.startsWith('.tmp-gen/') || target.startsWith('scripts/asset-gen/refs/')
+    let entry = null
+    if (!scratch && meta.kind === 'edit') entry = recordEdit(target, { source: meta.source, instruction: meta.instruction, seed: meta.seed + n - 1, date }, manifestPath)
+    else if (!scratch) entry = recordEntry(target, { family: meta.family, tier: meta.tier, subject: meta.subject, seed: meta.engine === 'zimage' ? meta.seed + n - 1 : meta.seed, date, recipe: recipeOf(meta, n) }, manifestPath)
     // a flagged candidate can still be picked on purpose; say so in the result so it is not lost
     const qcFlags = meta.qc?.find((c) => c.n === n)?.flags ?? []
     return { slug, picked: n, target, manifest: entry, qcFlags, meta }
@@ -239,6 +284,7 @@ const OPTIONS = {
     grid: { type: 'string' }, colors: { type: 'string' }, ref: { type: 'string', multiple: true }, 'control-strength': { type: 'string' }, 'control-end': { type: 'string' }, style: { type: 'string' }, negative: { type: 'string' }, layer: { type: 'boolean' }, 'no-layer': { type: 'boolean' },
     source: { type: 'string' }, mask: { type: 'string' }, denoise: { type: 'string' }, zimage: { type: 'string' }, name: { type: 'string' },
     'make-control': { type: 'string' }, from: { type: 'string' }, erode: { type: 'string' }, 'fill-holes': { type: 'string' }, thicken: { type: 'string' },
+    edit: { type: 'string' }, instruction: { type: 'string' }, backdrop: { type: 'string' },
     weapon: { type: 'string' }, hand: { type: 'string' }, 'grip-angle': { type: 'string' }, 'weapon-scale': { type: 'string' },
 }
 
@@ -279,6 +325,13 @@ export async function main(argv = process.argv.slice(2)) {
         const seed = v.seed !== undefined ? Number(v.seed) : Math.floor(Math.random() * 2 ** 31)
         return { ...(await generateStructure({ comfy, prompt: v.zimage, name: v.name, seed, count: v.count ? Number(v.count) : 8, tmpDir: TMP_DIR })), serverStarted: started }
     }
+    if (v.edit) {
+        if (!v.instruction) throw new Error('--edit <sprite> needs --instruction "<one change>"')
+        const { started } = await comfy.ensureServer()
+        await comfy.assertCheckpoint(KLEIN_UNET, DIFFUSION_MODEL)
+        const seed = v.seed !== undefined ? Number(v.seed) : Math.floor(Math.random() * 2 ** 31)
+        return { ...(await editSprite({ comfy, sprite: v.edit, instruction: v.instruction, target: v.target, seed, count: v.count ? Number(v.count) : 3, tag: v.tag, tmpDir: TMP_DIR, root: REPO_ROOT })), serverStarted: started }
+    }
     if (v.batch) {
         const jobs = parseJobs(JSON.parse(readFileSync(v.batch, 'utf8')))
         const bootStart = Date.now()
@@ -294,12 +347,12 @@ export async function main(argv = process.argv.slice(2)) {
     const bootStart = Date.now()
     const { started } = await comfy.ensureServer()
     const bootSeconds = Math.round((Date.now() - bootStart) / 100) / 10
-    await comfy.assertCheckpoint(family.checkpoint)
+    await comfy.assertCheckpoint(family.checkpoint, checkpointLoader(family))
     const seed = v.seed !== undefined ? Number(v.seed) : Math.floor(Math.random() * 2 ** 31)
     const result = await generateJob({
         comfy, familyId: v.family, target: v.target, subject: v.subject, seed,
         count: v.count ? Number(v.count) : 4, useRef: !v['no-ref'], tag: v.tag, tier: v.tier, control: v.control, weapon: v.weapon, source: v.source, mask: v.mask,
-        overrides: { denoise: v.denoise === undefined ? undefined : Number(v.denoise), steps: v.steps, cfg: v.cfg, ipWeight: v['ip-weight'], ipWeightType: v['ip-type'], ipCombine: v['ip-combine'], sampler: v.sampler, grid: v.grid, colors: v.colors, refs: v.ref, stylePrompt: v.style, negative: v.negative, layer: v['no-layer'] ? false : v.layer, erode: v.erode, fillHoles: v['fill-holes'], controlStrength: v['control-strength'] === undefined ? undefined : Number(v['control-strength']), controlEnd: v['control-end'] === undefined ? undefined : Number(v['control-end']) },
+        overrides: { denoise: num(v.denoise), steps: num(v.steps), cfg: num(v.cfg), ipWeight: num(v['ip-weight']), ipWeightType: v['ip-type'], ipCombine: v['ip-combine'], sampler: v.sampler, grid: num(v.grid), colors: num(v.colors), backdrop: v.backdrop, refs: v.ref, stylePrompt: v.style, negative: v.negative, layer: v['no-layer'] ? false : v.layer, erode: num(v.erode), fillHoles: num(v['fill-holes']), controlStrength: num(v['control-strength']), controlEnd: num(v['control-end']) },
     })
     return { ...result, serverStarted: started, bootSeconds }
 }

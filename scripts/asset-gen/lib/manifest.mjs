@@ -18,10 +18,22 @@ export function writeManifest(manifest, path = MANIFEST_PATH) {
     writeFileSync(path, JSON.stringify(sorted, null, 2) + '\n')
 }
 
-/** Creates or updates the entry for `target`, preserving fields this call does not own. */
-export function recordEntry(target, { family, tier = null, subject, seed, date = new Date().toISOString().slice(0, 10) }, path = MANIFEST_PATH) {
+const today = () => new Date().toISOString().slice(0, 10)
+
+/** Creates or updates the entry for `target`, preserving fields this call does not own. A new image has no `edits` yet. */
+export function recordEntry(target, { family, tier = null, subject, seed, date = today(), recipe }, path = MANIFEST_PATH) {
     const manifest = readManifest(path)
-    manifest[target] = { ...manifest[target], family, tier, subject, seed, date }
+    const { edits, recipe: _old, ...kept } = manifest[target] ?? {}
+    manifest[target] = { ...kept, family, tier, subject, seed, date, ...(recipe && { recipe }) }
+    writeManifest(manifest, path)
+    return manifest[target]
+}
+
+/** Appends a `--edit` to `target`'s entry. `from` names the edited sprite when the result went to another file. */
+export function recordEdit(target, { source, instruction, seed, date = today() }, path = MANIFEST_PATH) {
+    const manifest = readManifest(path)
+    const edit = { instruction, seed, date, ...(source !== target && { from: source }) }
+    manifest[target] = { ...manifest[target], edits: [...(manifest[target]?.edits ?? []), edit] }
     writeManifest(manifest, path)
     return manifest[target]
 }

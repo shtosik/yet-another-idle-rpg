@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import sharp from 'sharp'
 import { generateJob, pickCandidate } from '../generate.mjs'
 import { parseJobs, runBatch } from '../lib/batch.mjs'
-import { readManifest, recordEntry, writeManifest } from '../lib/manifest.mjs'
+import { readManifest, recordEdit, recordEntry, writeManifest } from '../lib/manifest.mjs'
 
 const scratch = () => mkdtempSync(join(tmpdir(), 'asset-gen-'))
 
@@ -94,7 +94,7 @@ test('--pick copies the candidate and creates/updates the manifest entry; scratc
     await run('src/enemies/wolf.png', 'a wolf', 5)
     const first = pickCandidate({ slug: 'enemy-pixel-wolf', n: 2, tmpDir, root, manifestPath, date: '2026-03-01' })
     assert.ok(existsSync(join(root, 'src/enemies/wolf.png')))
-    assert.deepEqual(first.manifest, { family: 'enemy-pixel', tier: 'tiny', subject: 'a wolf', seed: 5, date: '2026-03-01' })
+    assert.deepEqual(first.manifest, { family: 'enemy-pixel', tier: 'tiny', subject: 'a wolf', seed: 6, date: '2026-03-01', recipe: { model: 'z_image_turbo_bf16.safetensors' } }, 'Z-Image draws one image per seed, so candidate 2 is seed + 1')
 
     await run('src/enemies/wolf.png', 'a grey wolf', 6)
     pickCandidate({ slug: 'enemy-pixel-wolf', n: 1, tmpDir, root, manifestPath, date: '2026-03-02' })
@@ -107,6 +107,32 @@ test('--pick copies the candidate and creates/updates the manifest entry; scratc
     assert.equal(scratchPick.manifest, null)
     assert.equal(Object.keys(readManifest(manifestPath)).length, 1)
     assert.throws(() => pickCandidate({ slug: 'enemy-pixel-wolf', n: 9, tmpDir, root, manifestPath }), /--pick must be 1\.\.2/)
+})
+
+test('--pick records what an SDXL redo needs, and an edit is appended to the entry until the image is redrawn', async () => {
+    const root = scratch()
+    const tmpDir = join(root, '.tmp-gen')
+    const manifestPath = join(root, 'manifest.json')
+    const draw = () => generateJob({ comfy: fakeComfy(), familyId: 'item-pixel', target: 'src/items/bow.png', subject: 'a bow', seed: 5, count: 2, tmpDir, overrides: { ipWeight: 0.3, negative: undefined } })
+    await draw()
+    const { manifest } = pickCandidate({ slug: 'item-pixel-bow', n: 2, tmpDir, root, manifestPath })
+    assert.equal(manifest.seed, 5)
+    assert.deepEqual(manifest.recipe, { model: 'zavychromaxl_v80.safetensors', count: 2, pick: 2, ipWeight: 0.3 })
+
+    const edited = recordEdit('src/items/bow.png', { source: 'src/items/bow.png', instruction: 'add a string', seed: 9, date: '2026-04-01' }, manifestPath)
+    assert.equal(edited.subject, 'a bow')
+    assert.deepEqual(edited.edits, [{ instruction: 'add a string', seed: 9, date: '2026-04-01' }])
+    pickCandidate({ slug: 'item-pixel-bow', n: 1, tmpDir, root, manifestPath })
+    assert.equal(readManifest(manifestPath)['src/items/bow.png'].edits, undefined)
+})
+
+test('a Z-Image family rejects SDXL-only fields instead of ignoring them', async () => {
+    const job = { family: 'enemy-pixel', target: 'a.png', subject: 's' }
+    assert.throws(
+        () => parseJobs([{ ...job, control: 'spider', ipWeight: 0.5 }, { ...job, target: 'b.png', backdrop: 'blue' }]),
+        (err) => /job 0: enemy-pixel is drawn by Z-Image, which has no control, ipWeight \(use "enemy-sdxl"\)/.test(err.message) && /job 1: unknown backdrop "blue"/.test(err.message),
+    )
+    await assert.rejects(generateJob({ comfy: fakeComfy(), familyId: 'enemy-pixel', target: 'a.png', subject: 's', seed: 1, tmpDir: scratch(), overrides: { negative: 'x' } }), /has no negative/)
 })
 
 test('parseJobs checks regions: they need a mask job, a prompt and existing images', () => {

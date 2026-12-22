@@ -3,7 +3,10 @@
 // raw generation into game-ready art. Agents only ever supply the subject (content); everything here is style.
 //
 // Per family:
-//   checkpoint  installed SDXL checkpoint
+//   engine      'zimage' => Z-Image draws it from the text alone (default: SDXL). Such a family takes no control, source,
+//               reference strength or negative (ZIMAGE_UNSUPPORTED); its references only show the style on the sheet
+//   backdrop    zimage only: the flat colour the prompt asks for and the `key` post step cuts out
+//   checkpoint  installed SDXL checkpoint (the diffusion model for engine 'zimage')
 //   stylePrompt appended to the subject; negative is the negative prompt
 //   references  repo paths conditioning the IP-Adapter (style transfer)
 //   gen         [w, h] SDXL-native generation size
@@ -21,6 +24,7 @@
 import { existsSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { ZIMAGE_UNET } from './lib/zimage.mjs'
 
 export const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..')
 
@@ -33,6 +37,7 @@ export const FAMILY_TARGETS = {
     'skill-icon': [256, 256],
     'map-painterly': [1344, 752], // a 672×376 map window drawn at 2× (map-window.mjs scales it back)
     'enemy-pixel': [256, 256], // hard cap on the longer side; the real size comes from the Size tier
+    'enemy-sdxl': [256, 256],
 }
 
 /** Size tier -> longer side in px (CONTEXT.md: Size tier). 256 is the hard cap. */
@@ -51,7 +56,7 @@ const SINGLE_NEGATIVE = 'two animals, pair of animals, group of creatures, sever
 // The sprite stands alone: no mound, grass, soil or puddle under it (moss and roots in a prompt became a dirt mound)
 const ENVIRONMENT_NEGATIVE = 'grass, dirt mound, soil, rocks at the feet, puddle, ground patch, base under the feet, scenery'
 const GRITTY_NEGATIVE = 'cute, chibi, kawaii, plush toy, cartoon, mascot, big round eyes, childish, cheerful'
-const NEGATIVE_BASE = 'text, watermark, signature, frame, border, ui, blurry, photo, realistic, 3d render'
+const NEGATIVE_BASE = 'text, watermark, signature, frame, border, ui, blurry, photo, 3d render'
 
 const ITEM_REFS = ['cheese', 'machete', 'vialOfWater', 'stone', 'fish', 'wolfFangs'].map((n) => `scripts/asset-gen/refs/item/${n}.png`)
 /** Every family reference must be a frozen copy under this folder (registry validation enforces it). */
@@ -64,7 +69,7 @@ export const FAMILIES = {
         stylePrompt:
             'pixel art game item icon, single object centred, dark outline, limited colour palette, crisp hard pixels, ' +
             'plain flat solid light grey background',
-        negative: `${NEGATIVE_BASE}, multiple objects, ground shadow, gradient background, anti-aliased, smooth shading`,
+        negative: `${NEGATIVE_BASE}, realistic, multiple objects, ground shadow, gradient background, anti-aliased, smooth shading`,
         references: ITEM_REFS,
         gen: [1024, 1024],
         target: [48, 48],
@@ -87,13 +92,45 @@ export const FAMILIES = {
 
 export const ENEMY_ART_PIXEL = 2
 
+// Art-pixel size is fixed (2 output px, matching the legacy ~69×113 sprites shown at half size), so a smaller
+// tier simply has fewer art pixels. Outline and palette are applied on the cell grid, then blocks are scaled up.
+const ENEMY_PIXELS = [
+    ['trim'],
+    ['pixelate', { grid: '$inner', pad: 1 }],
+    ['outline', { px: 1 }],
+    ['quantize', { colors: 32 }],
+    ['upscale', { factor: '$factor' }],
+]
+
 FAMILIES['enemy-pixel'] = {
-    description: 'transparent pixel-art enemy sprite, ≤256 on the longer side by Size tier, natural aspect',
+    description: 'transparent pixel-art enemy sprite drawn by Z-Image, ≤256 on the longer side by Size tier, natural aspect',
+    engine: 'zimage',
+    checkpoint: ZIMAGE_UNET,
+    // "16-bit" or "retro" gives blocky cartoon figures; asking for fine pixels and realistic proportions matches the shipped set
+    stylePrompt:
+        'Highly detailed pixel art enemy sprite for a gritty dark fantasy RPG, fine pixels, realistic proportions, rich shading, ' +
+        'muted natural colours, dark outline. Whole body visible with margin.',
+    negative: '', // cfg 1: the model has no negative prompt
+    references: ENEMY_REFS,
+    backdrop: 'magenta',
+    gen: [1024, 1024],
+    target: [256, 256],
+    tiers: SIZE_TIERS,
+    artPixel: ENEMY_ART_PIXEL,
+    pixel: true,
+    alpha: true,
+    refBackground: [200, 200, 200],
+    post: [['key', { backdrop: 'magenta' }], ...ENEMY_PIXELS],
+    sampler: { steps: 8 },
+}
+
+FAMILIES['enemy-sdxl'] = {
+    description: 'enemy sprite by SDXL + LayerDiffuse: for jobs that need a control image, a weapon overlay or a source repaint (spiders, crabs)',
     checkpoint: 'zavychromaxl_v80.safetensors',
     // LayerDiffuse was trained against the plain SDXL model: with the Hyper LoRA, or with setting words such as "dark
     // fantasy" or a prompted background, its alpha comes out as garbage. Keep this prompt plain.
     stylePrompt: 'clean bright pixel art game sprite, flat colours, bold dark outline, simple shading with highlights, limited colour palette, isolated, no background',
-    negative: `${NEGATIVE_BASE}, multiple characters, ground shadow, gradient background, anti-aliased, smooth shading, ${GRITTY_NEGATIVE}, ${ANATOMY_NEGATIVE}, ${WEAPON_NEGATIVE}, ${SINGLE_NEGATIVE}, ${ENVIRONMENT_NEGATIVE}`,
+    negative: `${NEGATIVE_BASE}, realistic, multiple characters, ground shadow, gradient background, anti-aliased, smooth shading, ${GRITTY_NEGATIVE}, ${ANATOMY_NEGATIVE}, ${WEAPON_NEGATIVE}, ${SINGLE_NEGATIVE}, ${ENVIRONMENT_NEGATIVE}`,
     references: ENEMY_REFS,
     gen: [1024, 1024],
     target: [256, 256],
@@ -104,18 +141,12 @@ FAMILIES['enemy-pixel'] = {
     layer: true,
     lora: false,
     refBackground: [200, 200, 200],
-    // Art-pixel size is fixed (2 output px, matching the legacy ~69×113 sprites shown at half size), so a smaller
-    // tier simply has fewer art pixels. Outline and palette are applied on the cell grid, then blocks are scaled up.
     // `alpha` cleans the LayerDiffuse alpha; a job without `layer` (a `source` repaint) swaps it back to `matte`.
     // `unshadow` drops the opaque grey ground shadow LayerDiffuse paints under the feet.
     post: [
         ['alpha'],
         ['unshadow'],
-        ['trim'],
-        ['pixelate', { grid: '$inner', pad: 1 }],
-        ['outline', { px: 1 }],
-        ['quantize', { colors: 32 }],
-        ['upscale', { factor: '$factor' }],
+        ...ENEMY_PIXELS,
     ],
     // 0.5 left about half of the troll candidates with an opaque backdrop slab (LayerDiffuse alpha fails when the
     // references pull too little); 0.8 and 1.0 gave none in 16. 0.8 keeps more of the subject's own colour.
@@ -129,7 +160,7 @@ FAMILIES['zone-pixel'] = {
     stylePrompt:
         'pixel art game background, side-view landscape scene, no characters, no text, detailed environment, ' +
         'limited colour palette, crisp hard pixels, atmospheric depth',
-    negative: `${NEGATIVE_BASE}, characters, people, creatures, ui, anti-aliased, smooth gradient, photograph`,
+    negative: `${NEGATIVE_BASE}, realistic, characters, people, creatures, ui, anti-aliased, smooth gradient, photograph`,
     references: ['plains-vertical', 'horseshoeBeach-vertical', 'the-long-path-vertical'].map((n) => `scripts/asset-gen/refs/zone/${n}.png`),
     gen: [704, 1408],
     target: [832, 1664],
@@ -150,8 +181,8 @@ FAMILIES['town-painterly'] = {
     checkpoint: 'zavychromaxl_v80.safetensors',
     stylePrompt:
         'hand-drawn fantasy town illustration, bold dark ink outlines, flat cel colouring with soft shading, muted earthy palette, ' +
-        'elevated three-quarter view looking down on the scene, weathered wooden buildings, small background figures, no text, wide composition',
-    negative: `${NEGATIVE_BASE}, pixel art, low detail, ui, painterly, photorealistic, dramatic god rays, volumetric light, neon, oversaturated`,
+        'elevated three-quarter view looking down on the scene, weathered wooden buildings, no text, wide composition',
+    negative: `${NEGATIVE_BASE}, realistic, people, figures, characters, pixel art, low detail, ui, painterly, photorealistic, dramatic god rays, volumetric light, neon, oversaturated`,
     // frozen copies of the approved backgrounds (laHarpar's inked look, Mawood's dark twilight); never live src/assets files
     references: ['laHarpar', 'mawood'].map((n) => `scripts/asset-gen/refs/background/${n}.png`),
     gen: [1536, 640],
@@ -197,7 +228,7 @@ FAMILIES['skill-icon'] = {
     stylePrompt:
         'hand-drawn game skill icon, one bold subject filling the frame, close-up, thick dark ink outlines, flat cel colouring with scratchy hatching, ' +
         'thin pale glow around the subject, textured single-colour painted background, no text',
-    negative: `${NEGATIVE_BASE}, pixel art, multiple subjects, busy scene, landscape, tiny subject, photorealistic, smooth gradient, vignette, dark border, ${ANATOMY_NEGATIVE}`,
+    negative: `${NEGATIVE_BASE}, realistic, pixel art, multiple subjects, busy scene, landscape, tiny subject, photorealistic, smooth gradient, vignette, dark border, ${ANATOMY_NEGATIVE}`,
     // frozen copies of the hand-made 256px skill icons (the 512px ones are a different, painterly set); never live src/assets files
     references: ['attackPower', 'attackSpeed', 'knowledge', 'critChance', 'weaknesses', 'autoWaveProgression', 'overkill'].map((n) => `scripts/asset-gen/refs/skill/${n}.png`),
     gen: [1024, 1024],
@@ -220,7 +251,7 @@ FAMILIES['map-painterly'] = {
         'fantasy world map seen from directly overhead, orthographic top-down map view, flat map with no horizon, thick black ink outlines, ' +
         'large dense forests made of many tiny inked trees packed together, small grey mountains with ink hatching seen from above, ' +
         'clear blue water with darker ink-lined shores, thin pale dirt roads, soft watercolour shading, no text, no labels',
-    negative: `${NEGATIVE_BASE}, pixel art, lettering, labels, place names, compass rose, map legend, parchment border, parchment edges, torn paper, grid lines, horizon, sky, clouds, distant mountains, landscape painting, panorama, valley view, side view, characters, people, photorealistic, satellite image, neon, sparse scattered trees`,
+    negative: `${NEGATIVE_BASE}, realistic, pixel art, lettering, labels, place names, compass rose, map legend, parchment border, parchment edges, torn paper, grid lines, horizon, sky, clouds, distant mountains, landscape painting, panorama, valley view, side view, characters, people, photorealistic, satellite image, neon, sparse scattered trees`,
     // frozen 336² crops of the map at its own scale (never the live source.png): CLIP sees 224 px, so trees and peaks
     // reach it at about the size the 2× window draws them. 752² crops showed it a whole region and the trees came out wrong.
     references: ['forest', 'mountains', 'mixed'].map((n) => `scripts/asset-gen/refs/map/${n}.png`),
@@ -237,6 +268,9 @@ FAMILIES['map-painterly'] = {
     lora: false,
     sampler: { steps: 25, cfg: 5.5, sampler_name: 'dpmpp_2m', scheduler: 'karras' },
 }
+
+/** Job fields that only mean something to SDXL: a `zimage` family rejects them instead of ignoring them. */
+export const ZIMAGE_UNSUPPORTED = ['control', 'weapon', 'controlStrength', 'controlEnd', 'source', 'mask', 'regions', 'blockout', 'denoise', 'refs', 'ipWeight', 'ipWeightType', 'ipCombine', 'negative', 'layer', 'lora', 'cfg', 'sampler']
 
 /** Substitutes the tier tokens in a family's post list. Families without `tiers` pass through unchanged. */
 export function resolvePost(family, tier) {
