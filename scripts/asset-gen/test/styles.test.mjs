@@ -16,8 +16,28 @@ test('item-pixel is 48×48 transparent pixel art', () => {
     assert.equal(f.pixel, true)
 })
 
-test('enemy-pixel defaults to the validated LayerDiffuse recipe with frozen golden references', () => {
+test('enemy-pixel is drawn by Z-Image on a backdrop its key step cuts out', () => {
     const f = FAMILIES['enemy-pixel']
+    assert.equal(f.engine, 'zimage')
+    assert.deepEqual(f.post[0], ['key', { backdrop: f.backdrop }])
+    assert.ok(!f.post.some(([name]) => name === 'unshadow'), 'the key step removes the shadow with the backdrop')
+    const green = applyOverrides(f, { backdrop: 'green' })
+    assert.equal(green.backdrop, 'green')
+    assert.equal(green.post[0][1].backdrop, 'green')
+    assert.equal(f.backdrop, 'magenta', 'registry untouched')
+    assert.throws(() => applyOverrides(f, { backdrop: 'blue' }), /Unknown backdrop "blue"/)
+})
+
+test('no family bans a word its own style prompt asks for', () => {
+    for (const [id, f] of Object.entries(FAMILIES)) {
+        for (const term of f.negative.split(',').map((t) => t.trim()).filter((t) => t && t !== 'frame')) { // 'frame': a picture frame, not "filling the frame"
+            assert.doesNotMatch(f.stylePrompt, new RegExp(`(?<!no )\\b${term}\\b`, 'i'), `${id}: "${term}"`)
+        }
+    }
+})
+
+test('enemy-sdxl defaults to the validated LayerDiffuse recipe with frozen golden references', () => {
+    const f = FAMILIES['enemy-sdxl']
     assert.equal(f.layer, true)
     assert.equal(f.lora, false)
     assert.equal(f.ipWeight, 0.8, 'weaker references let LayerDiffuse leave an opaque backdrop slab')
@@ -32,7 +52,7 @@ test('enemy-pixel defaults to the validated LayerDiffuse recipe with frozen gold
 })
 
 test('applyOverrides layer: false turns an alpha family back into a matted one, and layer: true the reverse', () => {
-    const enemy = FAMILIES['enemy-pixel']
+    const enemy = FAMILIES['enemy-sdxl']
     const matted = applyOverrides(enemy, { layer: false })
     assert.equal(matted.layer, false)
     assert.equal(matted.post[0][0], 'matte')
@@ -45,7 +65,7 @@ test('applyOverrides layer: false turns an alpha family back into a matted one, 
 })
 
 test('applyOverrides erode and fillHoles tune the cutout step of the copy only', () => {
-    const enemy = FAMILIES['enemy-pixel']
+    const enemy = FAMILIES['enemy-sdxl']
     const tuned = applyOverrides(enemy, { erode: '14', fillHoles: '0.03' })
     assert.deepEqual(tuned.post.find(([n]) => n === 'alpha')[1], { erode: 14, holeArea: 0.03 })
     assert.deepEqual(enemy.post.find(([n]) => n === 'alpha')[1] ?? {}, {}, 'registry untouched')

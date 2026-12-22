@@ -80,10 +80,10 @@ export function createComfy({
         throw new Error(`ComfyUI did not become ready within ${readyTimeoutMs / 1000}s (pid ${child.pid})`)
     }
 
-    /** Throws a clear error when the checkpoint is not installed on the server. */
-    async function assertCheckpoint(name) {
-        const info = await getJson('/object_info/CheckpointLoaderSimple')
-        const available = info.CheckpointLoaderSimple?.input?.required?.ckpt_name?.[0] ?? []
+    /** Throws a clear error when the checkpoint (or the diffusion model a `UNETLoader` graph uses) is not installed on the server. */
+    async function assertCheckpoint(name, { node = 'CheckpointLoaderSimple', input = 'ckpt_name' } = {}) {
+        const info = await getJson(`/object_info/${node}`)
+        const available = info[node]?.input?.required?.[input]?.[0] ?? []
         if (!available.includes(name)) {
             throw new Error(`Checkpoint "${name}" is not installed on the ComfyUI server. Available: ${available.join(', ') || '(none)'}`)
         }
@@ -136,7 +136,14 @@ export function createComfy({
         }
     }
 
-    /** Submits `graph` and returns every SaveImage output as a PNG buffer. */
+    /** Takes a prompt off the server, queued or running: a job nobody waits for would hold up every later one. */
+    async function cancel(promptId) {
+        const post = (path, body) => fetchFn(base + path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+        await post('/queue', { delete: [promptId] })
+        await post('/interrupt', { prompt_id: promptId })
+    }
+
+    /** Submits `graph` and returns every image it outputs as a PNG buffer. */
     async function run(graph) {
         const socket = WebSocketImpl ? openSocket() : undefined
         const abort = new AbortController()
@@ -150,7 +157,10 @@ export function createComfy({
             if (!res.ok) throw new Error(`ComfyUI rejected the graph (HTTP ${res.status}): ${await res.text()}`)
             const { prompt_id: promptId } = await res.json()
             await Promise.race([socket?.wait(promptId) ?? new Promise(() => {}), waitViaHistory(promptId, abort.signal)])
-            if (abort.signal.aborted) throw new Error('timed out waiting for ComfyUI')
+            if (abort.signal.aborted) {
+                await cancel(promptId).catch(() => {}) // the timeout is the error to report, also when the server is gone
+                throw new Error('timed out waiting for ComfyUI')
+            }
             // The completion event can arrive a beat before /history carries the outputs, so retry briefly.
             let images = []
             for (let attempt = 0; attempt < outputRetries && !images.length; attempt++) {

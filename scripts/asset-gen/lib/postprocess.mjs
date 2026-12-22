@@ -293,6 +293,99 @@ export async function unshadow(buf, { band = 0.14, seedBand = 0.02, tolerance = 
     return png(data, width, height)
 }
 
+/** Flat backdrops a prompt can ask for, so the subject is cut out by colour (`key`). Green is for purple, pink or magenta subjects. */
+export const BACKDROPS = { magenta: { rgb: [255, 0, 255], prompt: 'pure magenta colour #FF00FF' }, green: { rgb: [0, 255, 0], prompt: 'pure green colour #00FF00' } }
+
+/** Hue as a 2D vector (red and blue against green, relative to brightness): a shadow on the backdrop keeps the backdrop's vector. */
+const hueVector = (r, g, b) => {
+    const max = Math.max(r, g, b) || 1
+    return [(r - g) / max, (b - g) / max]
+}
+const cosine = ([ax, ay], [bx, by]) => (ax * bx + ay * by) / (Math.hypot(ax, ay) * Math.hypot(bx, by) || 1)
+
+/** Share of the image's solid pixels whose hue would be keyed out with `backdrop`. */
+export async function backdropClash(buf, backdrop) {
+    const { data } = await raw(buf)
+    const nominal = hueVector(...BACKDROPS[backdrop].rgb)
+    let solid = 0, clash = 0
+    for (let i = 0; i < data.length; i += 4) {
+        if (data[i + 3] < 128) continue
+        solid++
+        const hue = hueVector(data[i], data[i + 1], data[i + 2])
+        if (Math.hypot(...hue) > 0.35 && cosine(hue, nominal) > 0.9) clash++
+    }
+    return solid ? clash / solid : 0
+}
+
+/**
+ * Cuts out a subject drawn on a flat `backdrop`. The model drifts from the asked colour (magenta comes out as pink or
+ * purple), so the real hue is sampled from a band near the edges and every pixel of that hue goes, at any brightness:
+ * the cast shadow and enclosed pockets (inside a bow, under an arm) with it. A frame the model painted along the edge
+ * is dropped too. An image without that backdrop is returned unchanged, which QC then flags as a slab.
+ */
+export async function key(buf, { backdrop = 'magenta', erode = 2, minArea = 0.0005, keepRatio = 0.02, holeArea = 0 } = {}) {
+    const { data, width, height } = await raw(buf)
+    const nominal = hueVector(...BACKDROPS[backdrop].rgb)
+    const hueAt = (p) => hueVector(data[p * 4], data[p * 4 + 1], data[p * 4 + 2])
+
+    const near = Math.round(Math.min(width, height) * 0.035), far = near * 2
+    const band = []
+    let bandSize = 0
+    for (let y = near; y < height - near; y += 2) {
+        for (let x = near; x < width - near; x += 2) {
+            if (x >= far && x < width - far && y >= far && y < height - far) continue
+            bandSize++
+            const hue = hueAt(y * width + x)
+            if (Math.hypot(...hue) > 0.35 && cosine(hue, nominal) > 0.7) band.push(hue)
+        }
+    }
+    if (band.length < bandSize / 4) return buf
+    const median = (axis) => band.map((hue) => hue[axis]).sort((a, b) => a - b)[band.length >> 1]
+    const sampled = [median(0), median(1)]
+    const strength = Math.hypot(...sampled)
+
+    const mask = new Uint8Array(width * height)
+    for (let p = 0; p < mask.length; p++) {
+        const hue = hueAt(p)
+        // the hue of a near-black pixel is noise: it is the subject's outline, never backdrop
+        const dark = Math.max(data[p * 4], data[p * 4 + 1], data[p * 4 + 2]) < 40
+        mask[p] = !dark && cosine(hue, sampled) > 0.965 && Math.hypot(...hue) > strength * 0.55 ? 0 : 1
+    }
+    dropFrame(mask, width, height)
+    cleanMask(mask, width, height, { minArea: 0, holeArea: Math.round(holeArea * mask.length), erode })
+    cleanMask(mask, width, height, { minArea: Math.round(minArea * mask.length), holeArea: 0, keepRatio })
+    for (let p = 0; p < mask.length; p++) data[p * 4 + 3] = mask[p] ? 255 : 0
+    return png(data, width, height)
+}
+
+/**
+ * Clears a painted frame (a line along the edges, with or without a pale mat outside it) from `mask`: on each side,
+ * everything outside the innermost row or column that is solid over nearly its whole length. The subject may touch the
+ * frame, so this cuts at the line instead of dropping the connected part.
+ */
+function dropFrame(mask, width, height) {
+    const reach = Math.round(Math.min(width, height) * 0.08)
+    /** Rows (or columns) to clear from one side; `at(depth, i)` is the pixel i along the line at that depth. */
+    const depthOf = (length, at) => {
+        let depth = 0
+        for (let d = 0; d < reach; d++) {
+            let solid = 0
+            for (let i = 0; i < length; i++) solid += mask[at(d, i)]
+            if (solid > length * 0.8) depth = d + 1
+        }
+        return depth
+    }
+    const top = depthOf(width, (d, i) => d * width + i)
+    const bottom = depthOf(width, (d, i) => (height - 1 - d) * width + i)
+    const left = depthOf(height, (d, i) => i * width + d)
+    const right = depthOf(height, (d, i) => i * width + width - 1 - d)
+    for (let y = 0; y < height; y++) {
+        for (let x = 0; x < width; x++) {
+            if (y < top || y >= height - bottom || x < left || x >= width - right) mask[y * width + x] = 0
+        }
+    }
+}
+
 /** Crops to the bounding box of pixels with alpha above `alphaMin`, plus `pad` transparent pixels. */
 export async function trim(buf, { alphaMin = 8, pad = 0 } = {}) {
     const { data, width, height } = await raw(buf)
@@ -457,7 +550,7 @@ export async function tile(buf, { radius = 20, rim = 8, shade = 0.55 } = {}) {
     return png(data, width, height)
 }
 
-export const STEPS = { matte, alpha, unshadow, keyout, trim, pixelate, upscale, quantize, outline, cover, shave, fit, tile }
+export const STEPS = { matte, alpha, key, unshadow, keyout, trim, pixelate, upscale, quantize, outline, cover, shave, fit, tile }
 
 /** Runs a family `post` list: `[['keyout', {…}], ['trim'], …]`. */
 export async function runPipeline(buf, steps) {

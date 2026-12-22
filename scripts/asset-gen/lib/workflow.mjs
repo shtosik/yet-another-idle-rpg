@@ -47,9 +47,8 @@ const DEFAULT_SAMPLER = { steps: 8, cfg: 5.5, sampler_name: 'euler', scheduler: 
  * @param {{mask: string, prompt: string, control?: {base64: string, strength?: number, end?: number, type?: string}}[]} [p.regions]
  *        regional prompts: inside each mask (base64, white = region) the subject is `prompt` and its own ControlNet
  *        image applies there only, e.g. a mountain range drawn as peaks scribble while the rest stays grassland
- * @param {string} [p.prefix]     SaveImage filename prefix
  */
-export function buildGraph({ family, subject, seed, refsBase64 = [], count = 1, useRef = true, control, source, regions = [], prefix = 'asset-gen' }) {
+export function buildGraph({ family, subject, seed, refsBase64 = [], count = 1, useRef = true, control, source, regions = [] }) {
     const sampler = { ...DEFAULT_SAMPLER, ...family.sampler }
     const withRefs = useRef && refsBase64.length > 0
 
@@ -237,6 +236,7 @@ export function buildGraph({ family, subject, seed, refsBase64 = [], count = 1, 
         graph.joinAlpha = { class_type: 'JoinImageWithAlpha', inputs: { image: ['decodeAlpha', 0], alpha: ['invertAlpha', 0] } }
         imageRef = ['joinAlpha', 0]
     }
-    graph.save = { class_type: 'SaveImage', inputs: { filename_prefix: prefix, images: imageRef } }
+    // PreviewImage writes to ComfyUI's temp folder, which it empties on start: the kept copy is .tmp-gen/<slug>/raw-N.png
+    graph.save = { class_type: 'PreviewImage', inputs: { images: imageRef } }
     return graph
 }

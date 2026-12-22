@@ -13,7 +13,7 @@ import { buildGraph, CONTROLNET_NAME, LINEART_TYPE } from '../lib/workflow.mjs'
 import { FAMILIES } from '../styles.mjs'
 import { applyOverrides, reprocessJob } from '../generate.mjs'
 
-const family = FAMILIES['enemy-pixel']
+const family = FAMILIES['enemy-sdxl']
 
 test('control images are 1024² white-on-black scribbles, and differ per creature', async () => {
     const images = {}
@@ -48,8 +48,8 @@ test('buildGraph with a control wires union ControlNet conditioning into the sam
 })
 
 test('batch jobs validate the control name', () => {
-    assert.equal(parseJobs([{ family: 'enemy-pixel', target: 'a.png', subject: 's', control: 'spider' }])[0].control, 'spider')
-    assert.throws(() => parseJobs([{ family: 'enemy-pixel', target: 'a.png', subject: 's', control: 'dragon' }]), /unknown control "dragon"/)
+    assert.equal(parseJobs([{ family: 'enemy-sdxl', target: 'a.png', subject: 's', control: 'spider' }])[0].control, 'spider')
+    assert.throws(() => parseJobs([{ family: 'enemy-sdxl', target: 'a.png', subject: 's', control: 'dragon' }]), /unknown control "dragon"/)
 })
 
 test('eatAttachedBackground removes backdrop attached to the subject but keeps same-coloured enclosed parts', () => {
@@ -121,7 +121,7 @@ test('applyOverrides can swap references and style prompt per job without touchi
 
 test('legacy crab references ship in the repo and batch jobs accept refs/style/control strength', () => {
     for (const name of ['legacy-crab', 'legacy-gangsterCrab']) assert.ok(existsSync(`scripts/asset-gen/refs/${name}.png`), name)
-    const [job] = parseJobs([{ family: 'enemy-pixel', target: 'a.png', subject: 's', control: 'crabFront', refs: ['scripts/asset-gen/refs/legacy-crab.png'], style: 'x', controlStrength: 0.4 }])
+    const [job] = parseJobs([{ family: 'enemy-sdxl', target: 'a.png', subject: 's', control: 'crabFront', refs: ['scripts/asset-gen/refs/legacy-crab.png'], style: 'x', controlStrength: 0.4 }])
     assert.deepEqual(job.refs, ['scripts/asset-gen/refs/legacy-crab.png'])
 })
 
@@ -166,6 +166,6 @@ test('makeControl stores the hand anchor, controlImage draws the weapon there, a
     } finally {
         delete CONTROLS.testBiped
     }
-    assert.throws(() => parseJobs([{ family: 'enemy-pixel', target: 'a.png', subject: 's', control: 'spider', weapon: 'whip' }]), /unknown weapon "whip"/)
-    assert.throws(() => parseJobs([{ family: 'enemy-pixel', target: 'a.png', subject: 's', control: 'spider', weapon: 'knife' }]), /hand anchor/)
+    assert.throws(() => parseJobs([{ family: 'enemy-sdxl', target: 'a.png', subject: 's', control: 'spider', weapon: 'whip' }]), /unknown weapon "whip"/)
+    assert.throws(() => parseJobs([{ family: 'enemy-sdxl', target: 'a.png', subject: 's', control: 'spider', weapon: 'knife' }]), /hand anchor/)
 })
